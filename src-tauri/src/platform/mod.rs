@@ -9,22 +9,41 @@ use crate::extraction::resolver::OcrLine;
 use crate::extraction::{ExtractionFailure, ExtractionSnapshot, ScreenPoint, ScreenRect};
 use crate::overlay::CapturedImage;
 use crate::storage::TriggerModifier;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::sync::Arc;
+
+fn deserialize_flexible_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum BoolOrInt {
+        Bool(bool),
+        Int(i64),
+    }
+
+    match BoolOrInt::deserialize(deserializer)? {
+        BoolOrInt::Bool(b) => Ok(b),
+        BoolOrInt::Int(n) => Ok(n != 0),
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "kind")]
 pub enum PlatformInputEvent {
     TriggerPressed {
+        #[serde(default, deserialize_with = "deserialize_flexible_bool")]
         sentence_modifier: bool,
         pointer: ScreenPoint,
     },
     TriggerReleased {
         pointer: ScreenPoint,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_flexible_bool")]
         clean_tap: bool,
     },
     SentenceModifierChanged {
+        #[serde(default, deserialize_with = "deserialize_flexible_bool")]
         active: bool,
         pointer: ScreenPoint,
     },
@@ -443,6 +462,30 @@ mod tests {
         let other: PlatformInputEvent =
             serde_json::from_str(r#"{"kind":"otherKeyPressed"}"#).expect("otherKeyPressed");
         assert_eq!(other, PlatformInputEvent::OtherKeyPressed);
+
+        // Guard against Objective-C NSNumber integer boxing (0 / 1) ever dropping triggerReleased!
+        let released_int_one: PlatformInputEvent = serde_json::from_str(
+            r#"{"kind":"triggerReleased","cleanTap":1,"pointer":{"x":100.0,"y":200.0}}"#,
+        )
+        .expect("triggerReleased must accept NSNumber int 1");
+        assert_eq!(
+            released_int_one,
+            PlatformInputEvent::TriggerReleased {
+                pointer: ScreenPoint::new(100.0, 200.0),
+                clean_tap: true,
+            }
+        );
+        let released_int_zero: PlatformInputEvent = serde_json::from_str(
+            r#"{"kind":"triggerReleased","cleanTap":0,"pointer":{"x":100.0,"y":200.0}}"#,
+        )
+        .expect("triggerReleased must accept NSNumber int 0");
+        assert_eq!(
+            released_int_zero,
+            PlatformInputEvent::TriggerReleased {
+                pointer: ScreenPoint::new(100.0, 200.0),
+                clean_tap: false,
+            }
+        );
     }
 
     #[test]

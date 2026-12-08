@@ -484,7 +484,7 @@ static bool lt_handle_ns_event(NSEvent *event) {
 
             lt_emit_event(@{
                 @"kind": @"triggerPressed",
-                @"sentenceModifier": @(nowSentence),
+                @"sentenceModifier": nowSentence ? @YES : @NO,
                 @"pointer": @{ @"x": @(pt.x), @"y": @(pt.y) }
             });
         } else if (!nowTrigger && g_trigger_down) {
@@ -507,9 +507,10 @@ static bool lt_handle_ns_event(NSEvent *event) {
                 g_last_tap_release_time = 0.0;
             }
 
+            bool emitCleanTap = cleanTap && !fireDoubleTap;
             lt_emit_event(@{
                 @"kind": @"triggerReleased",
-                @"cleanTap": @(cleanTap && !fireDoubleTap),
+                @"cleanTap": emitCleanTap ? @YES : @NO,
                 @"pointer": @{ @"x": @(pt.x), @"y": @(pt.y) }
             });
 
@@ -524,7 +525,7 @@ static bool lt_handle_ns_event(NSEvent *event) {
             g_other_key_during_tap = true;
             lt_emit_event(@{
                 @"kind": @"sentenceModifierChanged",
-                @"active": @(nowSentence),
+                @"active": nowSentence ? @YES : @NO,
                 @"pointer": @{ @"x": @(pt.x), @"y": @(pt.y) }
             });
         }
@@ -1347,7 +1348,7 @@ static bool lt_extract_selection_from_ax_element(
         @"text": trimmed,
         @"source": @"accessibility",
         @"role": role ?: [NSNull null],
-        @"pointerInside": @(pointerInside),
+        @"pointerInside": pointerInside ? @YES : @NO,
         @"appId": appId ?: [NSNull null]
     } mutableCopy];
     if (hasBounds) {

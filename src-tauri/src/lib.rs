@@ -662,8 +662,15 @@ impl AppController {
             None
         };
 
+        let api_key = self
+            .secrets
+            .get_secret(settings.active_provider.secret_account())
+            .unwrap_or_default();
+        let has_llm_key = !api_key.trim().is_empty();
+        let can_rescue_with_llm = settings.enable_llm_translation && has_llm_key;
         let run_llm = settings.enable_llm_translation
-            && !(snapshot.scope == ExtractionScope::Word && settings.word_fast_only);
+            && (!(snapshot.scope == ExtractionScope::Word && settings.word_fast_only)
+                || (!settings.enable_fast_mt && dict_entry.is_none() && has_llm_key));
 
         let initial_card = PopupCardViewState {
             visible: true,
@@ -729,7 +736,11 @@ impl AppController {
         if settings.enable_fast_mt {
             let ctrl_fast = Arc::clone(self);
             let text_fast = snapshot.text.clone();
+            let ctx_fast = snapshot.context.clone();
+            let scope_fast = snapshot.scope;
             let target_lang = settings.target_language.clone();
+            let rescue_llm_cfg = (!run_llm && can_rescue_with_llm)
+                .then(|| settings.build_llm_config(api_key.clone()));
 
             tauri::async_runtime::spawn(async move {
                 let fast_key = CacheKey::new(
@@ -764,17 +775,46 @@ impl AppController {
                         }
                     }
                     Err(err) => {
-                        let mut guard = ctrl_fast.state.lock();
-                        if guard.card.generation == gen
-                            && !guard.card.is_streaming
-                            && guard.card.llm_translation.is_empty()
-                            && guard.card.dictionary.is_none()
-                            && guard.card.translation_error.is_none()
-                        {
-                            guard.card.translation_error = Some(err.user_message());
-                            let updated = guard.card.clone();
-                            drop(guard);
-                            ctrl_fast.emit_popup_state(&updated);
+                        let should_rescue = {
+                            let mut guard = ctrl_fast.state.lock();
+                            if guard.card.generation == gen
+                                && !guard.card.is_streaming
+                                && guard.card.llm_translation.is_empty()
+                                && guard.card.dictionary.is_none()
+                            {
+                                if rescue_llm_cfg.is_some() {
+                                    guard.card.is_streaming = true;
+                                    guard.card.translation_error = None;
+                                    let updated = guard.card.clone();
+                                    drop(guard);
+                                    ctrl_fast.emit_popup_state(&updated);
+                                    true
+                                } else {
+                                    if guard.card.translation_error.is_none() {
+                                        guard.card.translation_error = Some(err.user_message());
+                                        let updated = guard.card.clone();
+                                        drop(guard);
+                                        ctrl_fast.emit_popup_state(&updated);
+                                    }
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        };
+
+                        if should_rescue {
+                            if let Some(llm_cfg) = rescue_llm_cfg {
+                                ctrl_fast
+                                    .run_llm_card_stream(
+                                        gen,
+                                        scope_fast,
+                                        llm_cfg,
+                                        text_fast,
+                                        ctx_fast,
+                                    )
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -784,99 +824,107 @@ impl AppController {
         // Tier 3: Concurrent SSE Streaming LLM Translation (200 ~ 400ms TTFT)
         if run_llm {
             let ctrl_llm = Arc::clone(self);
-            let query_mode = match snapshot.scope {
-                ExtractionScope::Word => QueryMode::Word,
-                ExtractionScope::Sentence | ExtractionScope::Label => QueryMode::Sentence,
-                ExtractionScope::Selection | ExtractionScope::RegionOcr => QueryMode::Selection,
-            };
-            let api_key = self
-                .secrets
-                .get_secret(settings.active_provider.secret_account())
-                .unwrap_or_default();
             let llm_cfg = settings.build_llm_config(api_key);
             let src_text = snapshot.text.clone();
             let src_ctx = snapshot.context.clone();
+            let scope = snapshot.scope;
 
             tauri::async_runtime::spawn(async move {
-                let cache_key = CacheKey::new(
-                    format!("llm:{:?}", llm_cfg.provider),
-                    &llm_cfg.model,
-                    query_mode,
-                    &llm_cfg.target_language,
-                    &src_text,
-                    src_ctx.as_deref(),
-                );
+                ctrl_llm
+                    .run_llm_card_stream(gen, scope, llm_cfg, src_text, src_ctx)
+                    .await;
+            });
+        }
+    }
 
-                if let Some(cached) = ctrl_llm.cache.get(&cache_key) {
-                    let mut guard = ctrl_llm.state.lock();
+    async fn run_llm_card_stream(
+        self: &Arc<Self>,
+        gen: u64,
+        scope: ExtractionScope,
+        llm_cfg: translation::LlmRequestConfig,
+        src_text: String,
+        src_ctx: Option<String>,
+    ) {
+        let query_mode = match scope {
+            ExtractionScope::Word => QueryMode::Word,
+            ExtractionScope::Sentence | ExtractionScope::Label => QueryMode::Sentence,
+            ExtractionScope::Selection | ExtractionScope::RegionOcr => QueryMode::Selection,
+        };
+        let cache_key = CacheKey::new(
+            format!("llm:{:?}", llm_cfg.provider),
+            &llm_cfg.model,
+            query_mode,
+            &llm_cfg.target_language,
+            &src_text,
+            src_ctx.as_deref(),
+        );
+
+        if let Some(cached) = self.cache.get(&cache_key) {
+            let mut guard = self.state.lock();
+            if guard.card.generation == gen {
+                guard.card.llm_translation = cached;
+                guard.card.is_streaming = false;
+                guard.card.ttft_ms = Some(0);
+                let updated = guard.card.clone();
+                drop(guard);
+                self.emit_popup_state(&updated);
+            }
+            return;
+        }
+
+        let mut stream_acc = String::new();
+        let mut first_emitted = false;
+        let mut last_emit = Instant::now();
+
+        let outcome = stream_llm_completion(
+            &llm_cfg,
+            &src_text,
+            src_ctx.as_deref(),
+            query_mode,
+            |delta| {
+                if !self.gate.is_current(gen) {
+                    return;
+                }
+                stream_acc.push_str(delta);
+                if !first_emitted || last_emit.elapsed() >= Duration::from_millis(28) {
+                    first_emitted = true;
+                    last_emit = Instant::now();
+                    let mut guard = self.state.lock();
                     if guard.card.generation == gen {
-                        guard.card.llm_translation = cached;
-                        guard.card.is_streaming = false;
-                        guard.card.ttft_ms = Some(0);
+                        guard.card.llm_translation = stream_acc.clone();
                         let updated = guard.card.clone();
                         drop(guard);
-                        ctrl_llm.emit_popup_state(&updated);
+                        self.emit_popup_state(&updated);
                     }
-                    return;
                 }
+            },
+        )
+        .await;
 
-                let mut stream_acc = String::new();
-                let mut first_emitted = false;
-                let mut last_emit = Instant::now();
+        if !self.gate.is_current(gen) {
+            return;
+        }
 
-                let outcome = stream_llm_completion(
-                    &llm_cfg,
-                    &src_text,
-                    src_ctx.as_deref(),
-                    query_mode,
-                    |delta| {
-                        if !ctrl_llm.gate.is_current(gen) {
-                            return;
-                        }
-                        stream_acc.push_str(delta);
-                        if !first_emitted || last_emit.elapsed() >= Duration::from_millis(28) {
-                            first_emitted = true;
-                            last_emit = Instant::now();
-                            let mut guard = ctrl_llm.state.lock();
-                            if guard.card.generation == gen {
-                                guard.card.llm_translation = stream_acc.clone();
-                                let updated = guard.card.clone();
-                                drop(guard);
-                                ctrl_llm.emit_popup_state(&updated);
-                            }
-                        }
-                    },
-                )
-                .await;
-
-                if !ctrl_llm.gate.is_current(gen) {
-                    return;
+        let mut guard = self.state.lock();
+        if guard.card.generation == gen {
+            guard.card.is_streaming = false;
+            match outcome {
+                Ok((final_text, ttft_ms)) => {
+                    self.cache.insert(cache_key, final_text.clone());
+                    guard.card.llm_translation = final_text;
+                    guard.card.ttft_ms = Some(ttft_ms);
+                    guard.card.translation_error = None;
                 }
-
-                let mut guard = ctrl_llm.state.lock();
-                if guard.card.generation == gen {
-                    guard.card.is_streaming = false;
-                    match outcome {
-                        Ok((final_text, ttft_ms)) => {
-                            ctrl_llm.cache.insert(cache_key, final_text.clone());
-                            guard.card.llm_translation = final_text;
-                            guard.card.ttft_ms = Some(ttft_ms);
-                        }
-                        Err(err) => {
-                            // Only surface Unconfigured error if Fast MT & Dictionary are also empty
-                            if guard.card.fast_translation.is_none()
-                                && guard.card.dictionary.is_none()
-                                || !matches!(err, translation::TranslationError::Unconfigured)
-                            {
-                                guard.card.translation_error = Some(err.user_message());
-                            }
-                        }
+                Err(err) => {
+                    // Only surface LLM error when neither Fast MT nor Offline Dictionary already provided a translation
+                    if guard.card.fast_translation.is_none() && guard.card.dictionary.is_none() {
+                        guard.card.translation_error = Some(err.user_message());
                     }
-                    let updated = guard.card.clone();
-                    drop(guard);
-                    ctrl_llm.emit_popup_state(&updated);
                 }
-            });
+            }
+            let updated = guard.card.clone();
+            drop(guard);
+            self.emit_popup_state(&updated);
         }
     }
 

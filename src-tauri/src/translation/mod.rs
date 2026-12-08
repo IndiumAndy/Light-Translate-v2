@@ -580,11 +580,34 @@ pub fn to_fast_mt_lang_code(target_lang: &str) -> &str {
     }
 }
 
-/// Keyless fast translation through Google's unofficial `client=gtx` endpoint.
-///
-/// There is no separate engine setting. A previous "Microsoft Edge" option did
-/// not call another service; saved settings that still contain `fastMtEngine`
-/// are ignored when `AppSettings` is loaded.
+fn parse_fast_mt_single_response(val: &Value) -> Option<String> {
+    let sentences = val.get(0)?.as_array()?;
+    let mut out = String::new();
+    for seg in sentences {
+        if let Some(piece) = seg.get(0).and_then(Value::as_str) {
+            out.push_str(piece);
+        }
+    }
+    let trimmed = out.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn parse_fast_mt_clients5_response(val: &Value) -> Option<String> {
+    let arr = val.as_array()?;
+    let first = arr.first()?;
+    let raw = if let Some(s) = first.as_str() {
+        s
+    } else if let Some(pair) = first.as_array() {
+        pair.first().and_then(Value::as_str)?
+    } else {
+        return None;
+    };
+    let trimmed = raw.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Keyless fast translation with automatic multi-endpoint failover (`dict-chrome-ex` -> `clients5` -> `gtx`)
+/// so shared proxy exit nodes where `client=gtx` hits HTTP 429 continue translating cleanly.
 pub async fn translate_fast_machine(
     text: &str,
     target_lang: &str,
@@ -607,55 +630,85 @@ pub async fn translate_fast_machine(
     };
 
     let encoded = urlencoding::encode(clean);
-    let url = format!(
-        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={tl}&dt=t&q={encoded}"
-    );
+    let candidates: [(String, bool); 3] = [
+        (
+            format!(
+                "https://translate.googleapis.com/translate_a/single?client=dict-chrome-ex&sl=auto&tl={tl}&dt=t&q={encoded}"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl={tl}&q={encoded}"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={tl}&dt=t&q={encoded}"
+            ),
+            true,
+        ),
+    ];
 
-    let resp = shared_http_client()
-        .get(&url)
-        .timeout(Duration::from_secs(4))
-        .send()
-        .await
-        .map_err(|e| TranslationError::Network(e.to_string()))?;
+    let mut last_err = TranslationError::InvalidResponse("极速机翻返回为空".into());
 
-    let status = resp.status().as_u16();
-    if status == 429 {
-        return Err(TranslationError::RateLimited);
-    }
-    if !resp.status().is_success() {
-        return Err(TranslationError::InvalidResponse(format!(
-            "Fast MT HTTP {status}"
-        )));
-    }
-
-    let val: Value = resp
-        .json()
-        .await
-        .map_err(|e| TranslationError::InvalidResponse(e.to_string()))?;
-
-    let mut out = String::new();
-    if let Some(sentences) = val.get(0).and_then(Value::as_array) {
-        for seg in sentences {
-            if let Some(piece) = seg.get(0).and_then(Value::as_str) {
-                out.push_str(piece);
+    for (url, is_single_schema) in &candidates {
+        let resp = match shared_http_client()
+            .get(url)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = TranslationError::Network(e.to_string());
+                continue;
             }
+        };
+
+        let status = resp.status().as_u16();
+        if status == 429 {
+            last_err = TranslationError::RateLimited;
+            continue;
         }
+        if !resp.status().is_success() {
+            last_err = TranslationError::InvalidResponse(format!("Fast MT HTTP {status}"));
+            continue;
+        }
+
+        let val: Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = TranslationError::InvalidResponse(e.to_string());
+                continue;
+            }
+        };
+
+        let parsed = if *is_single_schema {
+            parse_fast_mt_single_response(&val)
+        } else {
+            parse_fast_mt_clients5_response(&val)
+        };
+
+        let Some(trimmed) = parsed else {
+            last_err = TranslationError::InvalidResponse("极速机翻返回为空".into());
+            continue;
+        };
+
+        if !is_cjk_source
+            && tl != "en"
+            && clean.split_whitespace().count() >= 2
+            && trimmed.eq_ignore_ascii_case(clean)
+        {
+            last_err = TranslationError::InvalidResponse("极速机翻返回未翻译的原文回显".into());
+            continue;
+        }
+
+        return Ok(trimmed);
     }
 
-    let trimmed = out.trim().to_string();
-    if trimmed.is_empty() {
-        return Err(TranslationError::InvalidResponse("极速机翻返回为空".into()));
-    }
-    if !is_cjk_source
-        && tl != "en"
-        && clean.split_whitespace().count() >= 2
-        && trimmed.eq_ignore_ascii_case(clean)
-    {
-        return Err(TranslationError::InvalidResponse(
-            "极速机翻返回未翻译的原文回显".into(),
-        ));
-    }
-    Ok(trimmed)
+    Err(last_err)
 }
 
 // ============================================================================
@@ -818,5 +871,30 @@ mod tests {
         assert_eq!(to_fast_mt_lang_code("English"), "en");
         assert_eq!(to_fast_mt_lang_code("日本語"), "ja");
         assert_eq!(to_fast_mt_lang_code("fr"), "fr");
+    }
+
+    #[test]
+    fn parses_both_single_and_clients5_fast_mt_payloads() {
+        let single_payload: Value = serde_json::from_str(
+            r#"[[["你好世界。","Hello world. ",null,null,10],["你好吗？","How are you?",null,null,10]],null,"en"]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_fast_mt_single_response(&single_payload).as_deref(),
+            Some("你好世界。你好吗？")
+        );
+
+        let clients5_auto: Value =
+            serde_json::from_str(r#"[["你好世界。你好吗？","en"]]"#).unwrap();
+        assert_eq!(
+            parse_fast_mt_clients5_response(&clients5_auto).as_deref(),
+            Some("你好世界。你好吗？")
+        );
+
+        let clients5_explicit: Value = serde_json::from_str(r#"["你好"]"#).unwrap();
+        assert_eq!(
+            parse_fast_mt_clients5_response(&clients5_explicit).as_deref(),
+            Some("你好")
+        );
     }
 }
