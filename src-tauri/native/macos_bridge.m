@@ -110,7 +110,8 @@ static bool g_left_ctrl_down = false;
 static bool g_right_ctrl_down = false;
 static bool g_other_key_during_tap = false;
 static bool g_chord_poisoned = false;
-static bool g_ignoring_synthetic_c = false;
+static const int64_t kLTSyntheticEventMagic = 0x4C54524E53594E43LL; // 'LTRNSYNC'
+static volatile CFAbsoluteTime g_ignore_synthetic_c_until = 0.0;
 static CFAbsoluteTime g_last_tap_release_time = 0.0;
 static CGPoint g_tap_press_point = {0, 0};
 static CFAbsoluteTime g_tap_press_time = 0.0;
@@ -118,6 +119,7 @@ static uint32_t g_PopupWindowNumber = 0;
 static id g_global_key_monitor = nil;
 static id g_global_mouse_monitor = nil;
 static id g_local_event_monitor = nil;
+static id g_activity_token = nil;
 static EventHandlerRef g_carbon_hotkey_handler = NULL;
 static EventHotKeyRef g_selection_hotkey_ref = NULL;
 static EventHotKeyRef g_capture_hotkey_ref = NULL;
@@ -189,31 +191,29 @@ static void lt_sync_modifier_keycodes(unsigned short keyCode, NSEventModifierFla
     if (!optAny) {
         g_left_opt_down = false;
         g_right_opt_down = false;
+    } else if ((flags & (NX_DEVICELALTKEYMASK | NX_DEVICERALTKEYMASK)) != 0) {
+        // Read IOKit hardware left/right Option bits directly so missed events never invert toggle state
+        g_left_opt_down = (flags & NX_DEVICELALTKEYMASK) != 0;
+        g_right_opt_down = (flags & NX_DEVICERALTKEYMASK) != 0;
     } else {
         if (keyCode == kVK_Option) { // 58
-            g_left_opt_down = !g_left_opt_down;
+            g_left_opt_down = true;
         } else if (keyCode == kVK_RightOption) { // 61
-            g_right_opt_down = !g_right_opt_down;
-        }
-        // Fallback to IOKit device masks when Option was already held or synthesized
-        if (!g_left_opt_down && !g_right_opt_down) {
-            g_left_opt_down = (flags & NX_DEVICELALTKEYMASK) != 0;
-            g_right_opt_down = (flags & NX_DEVICERALTKEYMASK) != 0;
+            g_right_opt_down = true;
         }
     }
 
     if (!ctrlAny) {
         g_left_ctrl_down = false;
         g_right_ctrl_down = false;
+    } else if ((flags & (NX_DEVICELCTLKEYMASK | NX_DEVICERCTLKEYMASK)) != 0) {
+        g_left_ctrl_down = (flags & NX_DEVICELCTLKEYMASK) != 0;
+        g_right_ctrl_down = (flags & NX_DEVICERCTLKEYMASK) != 0;
     } else {
         if (keyCode == kVK_Control) { // 59
-            g_left_ctrl_down = !g_left_ctrl_down;
+            g_left_ctrl_down = true;
         } else if (keyCode == kVK_RightControl) { // 62
-            g_right_ctrl_down = !g_right_ctrl_down;
-        }
-        if (!g_left_ctrl_down && !g_right_ctrl_down) {
-            g_left_ctrl_down = (flags & NX_DEVICELCTLKEYMASK) != 0;
-            g_right_ctrl_down = (flags & NX_DEVICERCTLKEYMASK) != 0;
+            g_right_ctrl_down = true;
         }
     }
 }
@@ -414,6 +414,11 @@ static void lt_sync_carbon_hotkeys_on_main(void) {
 // Returns true when event matched an app-handled global shortcut (so local monitor can suppress beep)
 static bool lt_handle_ns_event(NSEvent *event) {
     if (!event) return false;
+    CGEventRef cgEv = [event CGEvent];
+    if (cgEv && CGEventGetIntegerValueField(cgEv, kCGEventSourceUserData) == kLTSyntheticEventMagic) {
+        return false;
+    }
+
     NSEventType type = [event type];
     if (g_shortcut_recording && (type == NSEventTypeFlagsChanged || type == NSEventTypeKeyDown)) {
         return false;
@@ -431,20 +436,46 @@ static bool lt_handle_ns_event(NSEvent *event) {
         bool ctrlHeld = (flags & NSEventModifierFlagControl) != 0;
         bool anyModHeld = cmdHeld || shiftHeld || optHeld || ctrlHeld;
 
+        // Detect a physical key-down of the configured trigger key itself.
+        // Because macOS FlagsChanged never auto-repeats, receiving the trigger key's own keyCode
+        // while its active flag is ON is strictly a fresh physical press (never a chord tail release
+        // such as lifting Command before Option in Cmd+Opt+T, where keyCode is kVK_Command).
+        bool isFreshTriggerKeyDown = false;
+        switch (g_trigger_modifier) {
+            case 1: // LeftOption
+                isFreshTriggerKeyDown = (keyCode == kVK_Option) && optHeld && g_left_opt_down;
+                break;
+            case 2: // RightOption
+                isFreshTriggerKeyDown = (keyCode == kVK_RightOption) && optHeld && g_right_opt_down;
+                break;
+            case 3: // Control
+                isFreshTriggerKeyDown = ((keyCode == kVK_Control && ctrlHeld && g_left_ctrl_down) ||
+                                         (keyCode == kVK_RightControl && ctrlHeld && g_right_ctrl_down));
+                break;
+            case 0: // AltOrOption
+            default:
+                isFreshTriggerKeyDown = ((keyCode == kVK_Option && optHeld && g_left_opt_down) ||
+                                         (keyCode == kVK_RightOption && optHeld && g_right_opt_down));
+                break;
+        }
+
         // Ignore Command/Shift-chord shortcuts so Cmd+Tab / Cmd+Opt+T never false-trigger hover
         // on release when Command is lifted before Option!
         if (cmdHeld || shiftHeld) {
             g_other_key_during_tap = true;
             g_chord_poisoned = true;
         }
-        if (!anyModHeld) {
+        // Clear stale chord poison when all modifiers are up OR when the user freshly presses the
+        // standalone trigger key with no Command/Shift held (recovers immediately if Dock / Spotlight /
+        // Secure Input swallowed a prior shortcut's modifier key-up event).
+        if (!anyModHeld || (isFreshTriggerKeyDown && !cmdHeld && !shiftHeld)) {
             g_chord_poisoned = false;
         }
 
         bool nowTrigger = !cmdHeld && !shiftHeld && !g_chord_poisoned && lt_is_trigger_active(flags);
         bool nowSentence = lt_is_sentence_mod_active(flags);
 
-        if (nowTrigger && !g_trigger_down) {
+        if (nowTrigger && (!g_trigger_down || isFreshTriggerKeyDown)) {
             g_trigger_down = true;
             g_sentence_mod_down = nowSentence;
             g_other_key_during_tap = nowSentence || cmdHeld || shiftHeld;
@@ -462,27 +493,31 @@ static bool lt_handle_ns_event(NSEvent *event) {
             CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
             double tapDuration = now - g_tap_press_time;
             double moveDist = hypot(pt.x - g_tap_press_point.x, pt.y - g_tap_press_point.y);
-            bool cleanTap = (!g_other_key_during_tap && !g_chord_poisoned && !cmdHeld && !shiftHeld && tapDuration < 0.28 && moveDist < 12.0);
+            bool cleanTap = (!g_other_key_during_tap && !g_chord_poisoned && !cmdHeld && !shiftHeld && tapDuration < 0.45 && moveDist < 20.0);
 
-            lt_emit_event(@{
-                @"kind": @"triggerReleased",
-                @"cleanTap": @(cleanTap),
-                @"pointer": @{ @"x": @(pt.x), @"y": @(pt.y) }
-            });
-
-            // Check clean double-tap for selection translation
+            bool fireDoubleTap = false;
             if (g_double_tap_enabled && cleanTap) {
-                if (now - g_last_tap_release_time <= 0.36) {
+                if (now - g_last_tap_release_time <= 0.38) {
                     g_last_tap_release_time = 0.0;
-                    lt_emit_event(@{
-                        @"kind": @"doubleTapSelection",
-                        @"pointer": @{ @"x": @(pt.x), @"y": @(pt.y) }
-                    });
+                    fireDoubleTap = true;
                 } else {
                     g_last_tap_release_time = now;
                 }
             } else {
                 g_last_tap_release_time = 0.0;
+            }
+
+            lt_emit_event(@{
+                @"kind": @"triggerReleased",
+                @"cleanTap": @(cleanTap && !fireDoubleTap),
+                @"pointer": @{ @"x": @(pt.x), @"y": @(pt.y) }
+            });
+
+            if (fireDoubleTap) {
+                lt_emit_event(@{
+                    @"kind": @"doubleTapSelection",
+                    @"pointer": @{ @"x": @(pt.x), @"y": @(pt.y) }
+                });
             }
         } else if (g_trigger_down && nowSentence != g_sentence_mod_down) {
             g_sentence_mod_down = nowSentence;
@@ -498,7 +533,7 @@ static bool lt_handle_ns_event(NSEvent *event) {
 
     if (type == NSEventTypeKeyDown) {
         unsigned short keyCode = [event keyCode];
-        if (g_ignoring_synthetic_c && keyCode == kVK_ANSI_C) {
+        if (keyCode == kVK_ANSI_C && CFAbsoluteTimeGetCurrent() < g_ignore_synthetic_c_until) {
             return false;
         }
         NSEventModifierFlags flags = [event modifierFlags];
@@ -542,6 +577,28 @@ static bool lt_handle_ns_event(NSEvent *event) {
         return false;
     }
 
+    if (type == NSEventTypeMouseMoved || type == NSEventTypeLeftMouseDragged || type == NSEventTypeRightMouseDragged ||
+        type == NSEventTypeLeftMouseDown || type == NSEventTypeRightMouseDown || type == NSEventTypeOtherMouseDown) {
+        // Self-heal stale modifier/chord state if macOS swallowed a modifier key-up during Cmd+Tab / Secure Input
+        NSEventModifierFlags mFlags = [event modifierFlags];
+        if ((mFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption | NSEventModifierFlagControl | NSEventModifierFlagShift)) == 0) {
+            g_left_opt_down = false;
+            g_right_opt_down = false;
+            g_left_ctrl_down = false;
+            g_right_ctrl_down = false;
+            g_chord_poisoned = false;
+            if (g_trigger_down) {
+                g_trigger_down = false;
+                g_sentence_mod_down = false;
+                lt_emit_event(@{
+                    @"kind": @"triggerReleased",
+                    @"cleanTap": @NO,
+                    @"pointer": @{ @"x": @(pt.x), @"y": @(pt.y) }
+                });
+            }
+        }
+    }
+
     if (type == NSEventTypeMouseMoved || type == NSEventTypeLeftMouseDragged || type == NSEventTypeRightMouseDragged) {
         lt_emit_event(@{
             @"kind": @"pointerMoved",
@@ -563,6 +620,13 @@ static bool lt_handle_ns_event(NSEvent *event) {
 void lt_macos_start_input_monitor(lt_input_event_cb callback) {
     g_input_cb = callback;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (!g_activity_token) {
+            // Prevent macOS App Nap from throttling global modifier RunLoop events or coalescing the
+            // 25ms dwell timer when all windows are closed to the menu bar (LSUIElement background mode).
+            g_activity_token = [[NSProcessInfo processInfo]
+                beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                                  reason:@"Light Translate global modifier trigger monitor"];
+        }
         NSEventMask keyMask = NSEventMaskFlagsChanged | NSEventMaskKeyDown;
         NSEventMask mouseMask = NSEventMaskMouseMoved
                               | NSEventMaskLeftMouseDragged
@@ -752,41 +816,61 @@ static NSMutableSet<NSNumber *> *lt_awakened_pids(void) {
     return set;
 }
 
-static bool lt_ensure_app_ax_awake(pid_t pid, NSString *bundleId) {
+static bool lt_is_chromium_or_electron_bundle(NSString *bundleId) {
+    NSString *lower = (bundleId ?: @"").lowercaseString;
+    return ([lower containsString:@"chrome"] ||
+            [lower containsString:@"chromium"] ||
+            [lower containsString:@"brave"] ||
+            [lower containsString:@"edgemac"] ||
+            [lower containsString:@"arc"] ||
+            [lower containsString:@"vivaldi"] ||
+            [lower containsString:@"firefox"] ||
+            [lower containsString:@"zen"] ||
+            [lower containsString:@"safari"] ||
+            [lower containsString:@"webkit"] ||
+            [lower containsString:@"vscode"] ||
+            [lower containsString:@"electron"] ||
+            [lower containsString:@"notion"] ||
+            [lower containsString:@"obsidian"] ||
+            [lower containsString:@"cursor"] ||
+            [lower containsString:@"antigravity"] ||
+            [lower containsString:@"slack"] ||
+            [lower containsString:@"discord"] ||
+            [lower containsString:@"feishu"] ||
+            [lower containsString:@"lark"] ||
+            [lower containsString:@"ego"] ||
+            [lower containsString:@"grok"]);
+}
+
+static bool lt_ensure_app_ax_awake(pid_t pid, NSString *bundleId, bool forceEnhanced) {
     if (pid <= 0) return false;
+    bool firstWake = false;
     NSMutableSet<NSNumber *> *awakened = lt_awakened_pids();
     @synchronized (awakened) {
-        if ([awakened containsObject:@(pid)]) return false;
-        [awakened addObject:@(pid)];
+        if (![awakened containsObject:@(pid)]) {
+            [awakened addObject:@(pid)];
+            firstWake = true;
+        }
+    }
+
+    bool isLazyWebApp = lt_is_chromium_or_electron_bundle(bundleId);
+    if (!firstWake && !isLazyWebApp && !forceEnhanced) {
+        return false;
     }
 
     AXUIElementRef appElem = AXUIElementCreateApplication(pid);
-    if (!appElem) return false;
-    AXUIElementSetMessagingTimeout(appElem, 0.25f);
+    if (!appElem) return firstWake;
+    AXUIElementSetMessagingTimeout(appElem, 0.2f);
 
-    // Inject AXManualAccessibility = true to wake Chromium, Electron, Firefox, Arc, Brave, VS Code, Notion, etc.
+    // Re-assert AXManualAccessibility = true so Chromium / Electron / Firefox renderers that auto-disabled
+    // accessibility after idle or spawned new tab processes immediately rebuild their DOM AX trees.
     AXUIElementSetAttributeValue(appElem, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
 
-    // For known Chromium/Electron bundles, also set AXEnhancedUserInterface if needed
-    NSString *lower = (bundleId ?: @"").lowercaseString;
-    if ([lower containsString:@"chrome"] ||
-        [lower containsString:@"chromium"] ||
-        [lower containsString:@"brave"] ||
-        [lower containsString:@"edgemac"] ||
-        [lower containsString:@"arc"] ||
-        [lower containsString:@"vivaldi"] ||
-        [lower containsString:@"vscode"] ||
-        [lower containsString:@"electron"] ||
-        [lower containsString:@"notion"] ||
-        [lower containsString:@"obsidian"] ||
-        [lower containsString:@"cursor"] ||
-        [lower containsString:@"antigravity"] ||
-        [lower containsString:@"ego"] ||
-        [lower containsString:@"grok"]) {
+    if ((firstWake || forceEnhanced) && isLazyWebApp) {
         AXUIElementSetAttributeValue(appElem, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
     }
     CFRelease(appElem);
-    return true;
+    return firstWake;
 }
 
 static NSString *lt_ax_string(AXUIElementRef elem, CFStringRef attr) {
@@ -873,7 +957,7 @@ static bool lt_ax_bounds_for_range(AXUIElementRef elem, CFRange range, CGRect *o
     return ok;
 }
 
-static bool lt_ax_range_for_position(AXUIElementRef elem, CGPoint pt, CFRange *outRange) {
+static bool lt_ax_raw_range_for_position(AXUIElementRef elem, CGPoint pt, CFRange *outRange) {
     AXValueRef param = AXValueCreate(kAXValueCGPointType, &pt);
     if (!param) return false;
     CFTypeRef val = NULL;
@@ -881,9 +965,7 @@ static bool lt_ax_range_for_position(AXUIElementRef elem, CGPoint pt, CFRange *o
     if (AXUIElementCopyParameterizedAttributeValue(elem, kAXRangeForPositionParameterizedAttribute, param, &val) == kAXErrorSuccess && val) {
         if (CFGetTypeID(val) == AXValueGetTypeID()) {
             CFRange r = CFRangeMake(0, 0);
-            // Zero-length CFRange(loc, 0) means the element has no character glyph mapping at `pt`
-            // (e.g. Chrome `chrome://flags` headings returning {0, 0}) and must never be treated as a hit.
-            if (AXValueGetValue((AXValueRef)val, kAXValueCFRangeType, &r) && r.location >= 0 && r.length > 0) {
+            if (AXValueGetValue((AXValueRef)val, kAXValueCFRangeType, &r) && r.location >= 0 && r.length >= 0) {
                 *outRange = r;
                 ok = true;
             }
@@ -894,6 +976,15 @@ static bool lt_ax_range_for_position(AXUIElementRef elem, CGPoint pt, CFRange *o
     return ok;
 }
 
+static bool lt_ax_range_for_position(AXUIElementRef elem, CGPoint pt, CFRange *outRange) {
+    CFRange r = CFRangeMake(0, 0);
+    if (lt_ax_raw_range_for_position(elem, pt, &r) && r.length > 0) {
+        *outRange = r;
+        return true;
+    }
+    return false;
+}
+
 static bool lt_ax_has_verified_range_at_point(
     AXUIElementRef elem,
     CGPoint pt,
@@ -902,14 +993,39 @@ static bool lt_ax_has_verified_range_at_point(
     bool *outHasCharBounds
 ) {
     CFRange r = CFRangeMake(0, 0);
-    if (!lt_ax_range_for_position(elem, pt, &r) || r.length > 128) {
+    if (!lt_ax_raw_range_for_position(elem, pt, &r) || r.length > 128) {
+        return false;
+    }
+
+    // Zero-length CFRange(loc, 0) can mean either an unmapped heading (e.g. Chrome `chrome://flags`
+    // returning {0, 0}) OR a genuine inter-glyph caret hit in NSTextView / WebKit / Gecko / Xcode.
+    // Accept zero-length hits ONLY when probing the adjacent 1-char glyph produces an exact verified
+    // bounding box right under `pt`!
+    if (r.length == 0) {
+        CGRect b = CGRectZero;
+        CFRange probe = CFRangeMake(r.location, 1);
+        if (lt_ax_bounds_for_range(elem, probe, &b) && CGRectContainsPoint(CGRectInset(b, -14.0, -10.0), pt)) {
+            if (outRange) *outRange = probe;
+            if (outCharBounds) *outCharBounds = b;
+            if (outHasCharBounds) *outHasCharBounds = true;
+            return true;
+        }
+        if (r.location > 0) {
+            CFRange prevProbe = CFRangeMake(r.location - 1, 1);
+            if (lt_ax_bounds_for_range(elem, prevProbe, &b) && CGRectContainsPoint(CGRectInset(b, -14.0, -10.0), pt)) {
+                if (outRange) *outRange = prevProbe;
+                if (outCharBounds) *outCharBounds = b;
+                if (outHasCharBounds) *outHasCharBounds = true;
+                return true;
+            }
+        }
         return false;
     }
 
     CGRect b = CGRectZero;
     if (lt_ax_bounds_for_range(elem, r, &b)) {
         // Reject clamped / bogus character hits far away from the actual cursor position.
-        if (!CGRectContainsPoint(CGRectInset(b, -24.0, -14.0), pt)) {
+        if (!CGRectContainsPoint(CGRectInset(b, -24.0, -18.0), pt)) {
             return false;
         }
         if (outRange) *outRange = r;
@@ -1032,28 +1148,37 @@ static NSString *lt_clipboard_fallback_copy(void) {
         if (entry.count > 0) [backup addObject:entry];
     }
 
-    // 2. Synthesize isolated Cmd+C via private event source so physical Option/Control keys never leak in
-    g_ignoring_synthetic_c = true;
+    // 2. Synthesize isolated Cmd+C via private event source, tagged so our global NSEvent monitor
+    //    never mistakes the async delivery of synthetic Cmd+C for a user chord!
+    g_ignore_synthetic_c_until = CFAbsoluteTimeGetCurrent() + 0.35;
     CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
     CGEventRef keyDown = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_ANSI_C, true);
     CGEventRef keyUp = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_ANSI_C, false);
-    CGEventSetFlags(keyDown, kCGEventFlagMaskCommand);
-    CGEventSetFlags(keyUp, kCGEventFlagMaskCommand);
-    CGEventPost(kCGHIDEventTap, keyDown);
-    CGEventPost(kCGHIDEventTap, keyUp);
-    if (keyDown) CFRelease(keyDown);
-    if (keyUp) CFRelease(keyUp);
+    if (keyDown) {
+        CGEventSetFlags(keyDown, kCGEventFlagMaskCommand);
+        CGEventSetIntegerValueField(keyDown, kCGEventSourceUserData, kLTSyntheticEventMagic);
+        CGEventPost(kCGHIDEventTap, keyDown);
+        CFRelease(keyDown);
+    }
+    if (keyUp) {
+        CGEventSetFlags(keyUp, kCGEventFlagMaskCommand);
+        CGEventSetIntegerValueField(keyUp, kCGEventSourceUserData, kLTSyntheticEventMagic);
+        CGEventPost(kCGHIDEventTap, keyUp);
+        CFRelease(keyUp);
+    }
     if (src) CFRelease(src);
-    g_ignoring_synthetic_c = false;
-    // 3. Poll up to ~35ms for pasteboard update
+
+    // 3. Poll up to ~160ms for pasteboard update (breaks immediately once changeCount increments;
+    //    accommodates Chromium/Electron Mojo IPC + web JS `copy` handlers without clobbering late copies)
     NSString *copied = nil;
-    for (int i = 0; i < 7; i++) {
+    for (int i = 0; i < 32; i++) {
         usleep(5000); // 5ms
         if ([pb changeCount] != initialChange) {
             copied = [[pb stringForType:NSPasteboardTypeString] copy];
             break;
         }
     }
+    g_ignore_synthetic_c_until = CFAbsoluteTimeGetCurrent() + 0.12;
 
     // 4. Restore original clipboard immediately
     [pb clearContents];
@@ -1072,6 +1197,346 @@ static NSString *lt_clipboard_fallback_copy(void) {
     return copied;
 }
 
+static NSString *lt_ax_string_for_marker_range(AXUIElementRef elem, CFTypeRef markerRange) {
+    if (!elem || !markerRange) return nil;
+    CFTypeRef val = NULL;
+    NSString *res = nil;
+    if (AXUIElementCopyParameterizedAttributeValue(elem, CFSTR("AXStringForTextMarkerRange"), markerRange, &val) == kAXErrorSuccess && val) {
+        if (CFGetTypeID(val) == CFStringGetTypeID()) {
+            res = [(__bridge NSString *)val copy];
+        } else if (CFGetTypeID(val) == CFAttributedStringGetTypeID()) {
+            res = [[(__bridge NSAttributedString *)val string] copy];
+        }
+        CFRelease(val);
+    }
+    if (!res || res.length == 0) {
+        CFTypeRef attrVal = NULL;
+        if (AXUIElementCopyParameterizedAttributeValue(elem, CFSTR("AXAttributedStringForTextMarkerRange"), markerRange, &attrVal) == kAXErrorSuccess && attrVal) {
+            if (CFGetTypeID(attrVal) == CFAttributedStringGetTypeID()) {
+                res = [[(__bridge NSAttributedString *)attrVal string] copy];
+            } else if (CFGetTypeID(attrVal) == CFStringGetTypeID()) {
+                res = [(__bridge NSString *)attrVal copy];
+            }
+            CFRelease(attrVal);
+        }
+    }
+    return res;
+}
+
+static bool lt_ax_bounds_for_marker_range(AXUIElementRef elem, CFTypeRef markerRange, CGRect *outRect) {
+    if (!elem || !markerRange) return false;
+    CFTypeRef boundsVal = NULL;
+    bool ok = false;
+    if (AXUIElementCopyParameterizedAttributeValue(elem, CFSTR("AXBoundsForTextMarkerRange"), markerRange, &boundsVal) == kAXErrorSuccess && boundsVal) {
+        if (CFGetTypeID(boundsVal) == AXValueGetTypeID()) {
+            CGRect r = CGRectZero;
+            if (AXValueGetValue((AXValueRef)boundsVal, kAXValueCGRectType, &r) && r.size.width > 0 && r.size.height > 0) {
+                *outRect = r;
+                ok = true;
+            }
+        }
+        CFRelease(boundsVal);
+    }
+    return ok;
+}
+
+static bool lt_extract_selection_from_ax_element(
+    AXUIElementRef elem,
+    CGPoint pt,
+    NSString *appId,
+    NSDictionary **outResp,
+    bool *outBlockedSensitive
+) {
+    if (!elem) return false;
+    AXUIElementSetMessagingTimeout(elem, 0.2f);
+
+    pid_t ownerPid = 0;
+    if (AXUIElementGetPid(elem, &ownerPid) == kAXErrorSuccess && ownerPid == getpid()) {
+        return false;
+    }
+    if (lt_ax_is_protected(elem)) {
+        if (outBlockedSensitive) *outBlockedSensitive = true;
+        return false;
+    }
+
+    NSString *role = lt_ax_string(elem, kAXRoleAttribute);
+    CGRect elemRect = CGRectZero;
+    bool hasElemRect = lt_ax_frame(elem, &elemRect);
+    NSString *selText = lt_ax_string(elem, kAXSelectedTextAttribute);
+    CGRect selBounds = CGRectZero;
+    bool hasBounds = false;
+    CFRange selectedRange = CFRangeMake(0, 0);
+    bool hasSelectedRange = false;
+
+    CFTypeRef rangeRef = NULL;
+    if (AXUIElementCopyAttributeValue(elem, kAXSelectedTextRangeAttribute, &rangeRef) == kAXErrorSuccess && rangeRef) {
+        if (CFGetTypeID(rangeRef) == AXValueGetTypeID()) {
+            CFRange r = CFRangeMake(0, 0);
+            if (AXValueGetValue((AXValueRef)rangeRef, kAXValueCFRangeType, &r) && r.location >= 0 && r.length > 0) {
+                selectedRange = r;
+                hasSelectedRange = true;
+                if (!selText || selText.length == 0) {
+                    selText = lt_ax_string_for_range(elem, r);
+                }
+                hasBounds = lt_ax_bounds_for_range(elem, r, &selBounds);
+            }
+        }
+        CFRelease(rangeRef);
+    }
+
+    if (!selText || selText.length == 0 || !hasBounds) {
+        CFTypeRef markerRange = NULL;
+        if (AXUIElementCopyAttributeValue(elem, CFSTR("AXSelectedTextMarkerRange"), &markerRange) == kAXErrorSuccess && markerRange) {
+            if (!selText || selText.length == 0) {
+                selText = lt_ax_string_for_marker_range(elem, markerRange);
+            }
+            if (!hasBounds) {
+                hasBounds = lt_ax_bounds_for_marker_range(elem, markerRange, &selBounds);
+            }
+            CFRelease(markerRange);
+        }
+    }
+
+    if (!selText || selText.length == 0) {
+        CFTypeRef markerRangesRef = NULL;
+        if (AXUIElementCopyAttributeValue(elem, CFSTR("AXSelectedTextMarkerRanges"), &markerRangesRef) == kAXErrorSuccess && markerRangesRef) {
+            if (CFGetTypeID(markerRangesRef) == CFArrayGetTypeID()) {
+                CFArrayRef arr = (CFArrayRef)markerRangesRef;
+                CFIndex cnt = MIN(CFArrayGetCount(arr), 8);
+                NSMutableString *joined = [NSMutableString string];
+                for (CFIndex i = 0; i < cnt; i++) {
+                    CFTypeRef mr = CFArrayGetValueAtIndex(arr, i);
+                    NSString *piece = lt_ax_string_for_marker_range(elem, mr);
+                    if (piece.length > 0) {
+                        if (joined.length > 0) [joined appendString:@"\n"];
+                        [joined appendString:piece];
+                    }
+                    CGRect pieceRect = CGRectZero;
+                    if (lt_ax_bounds_for_marker_range(elem, mr, &pieceRect)) {
+                        selBounds = hasBounds ? CGRectUnion(selBounds, pieceRect) : pieceRect;
+                        hasBounds = true;
+                    }
+                }
+                if (joined.length > 0) {
+                    selText = joined;
+                }
+            }
+            CFRelease(markerRangesRef);
+        }
+    }
+
+    NSString *trimmed = [selText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!trimmed || trimmed.length == 0) {
+        return false;
+    }
+
+    bool pointerInside = false;
+    if (hasBounds && CGRectContainsPoint(CGRectInset(selBounds, -6.0, -6.0), pt)) {
+        pointerInside = true;
+        CFRange ptRange = CFRangeMake(0, 0);
+        if (hasSelectedRange && lt_ax_range_for_position(elem, pt, &ptRange)) {
+            if (ptRange.location < selectedRange.location ||
+                ptRange.location >= selectedRange.location + selectedRange.length) {
+                pointerInside = false;
+            }
+        }
+    }
+
+    NSMutableDictionary *resp = [@{
+        @"status": @"ok",
+        @"text": trimmed,
+        @"source": @"accessibility",
+        @"role": role ?: [NSNull null],
+        @"pointerInside": @(pointerInside),
+        @"appId": appId ?: [NSNull null]
+    } mutableCopy];
+    if (hasBounds) {
+        resp[@"rect"] = @{
+            @"x": @(selBounds.origin.x),
+            @"y": @(selBounds.origin.y),
+            @"width": @(selBounds.size.width),
+            @"height": @(selBounds.size.height)
+        };
+    }
+    if (hasElemRect) {
+        resp[@"elemRect"] = @{
+            @"x": @(elemRect.origin.x),
+            @"y": @(elemRect.origin.y),
+            @"width": @(elemRect.size.width),
+            @"height": @(elemRect.size.height)
+        };
+    }
+    if (outResp) *outResp = resp;
+    return true;
+}
+
+static bool lt_climb_ancestors_for_selection(
+    AXUIElementRef startElem,
+    int maxHops,
+    CGPoint pt,
+    NSString *appId,
+    NSDictionary **outResp,
+    bool *outBlockedSensitive
+) {
+    if (!startElem) return false;
+    AXUIElementRef cur = (AXUIElementRef)CFRetain(startElem);
+    for (int hop = 0; hop < maxHops; hop++) {
+        CFTypeRef parentRef = NULL;
+        AXError err = AXUIElementCopyAttributeValue(cur, kAXParentAttribute, &parentRef);
+        CFRelease(cur);
+        if (err != kAXErrorSuccess || !parentRef || CFGetTypeID(parentRef) != AXUIElementGetTypeID()) {
+            if (parentRef) CFRelease(parentRef);
+            break;
+        }
+        AXUIElementRef parent = (AXUIElementRef)parentRef;
+        AXUIElementSetMessagingTimeout(parent, 0.2f);
+        NSString *pRole = lt_ax_string(parent, kAXRoleAttribute) ?: @"";
+        if ([pRole isEqualToString:@"AXApplication"] || [pRole isEqualToString:@"AXWindow"]) {
+            CFRelease(parent);
+            break;
+        }
+        if ([pRole isEqualToString:@"AXWebArea"] ||
+            [pRole isEqualToString:@"AXTextArea"] ||
+            [pRole isEqualToString:@"AXDocument"] ||
+            [pRole isEqualToString:@"AXScrollArea"]) {
+            if (lt_extract_selection_from_ax_element(parent, pt, appId, outResp, outBlockedSensitive)) {
+                CFRelease(parent);
+                return true;
+            }
+            if (outBlockedSensitive && *outBlockedSensitive) {
+                CFRelease(parent);
+                return false;
+            }
+        }
+        cur = parent;
+    }
+    return false;
+}
+
+static bool lt_probe_ax_selection_once(
+    pid_t frontPid,
+    CGPoint pt,
+    NSString *appId,
+    NSDictionary **outResp,
+    bool *outBlockedSensitive,
+    bool *outBareShell
+) {
+    if (outBlockedSensitive) *outBlockedSensitive = false;
+    if (outBareShell) *outBareShell = false;
+
+    AXUIElementRef sys = AXUIElementCreateSystemWide();
+    AXUIElementSetMessagingTimeout(sys, 0.2f);
+    CFTypeRef focusedRef = NULL;
+    AXError err = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute, &focusedRef);
+    CFRelease(sys);
+
+    AXUIElementRef focused = NULL;
+    if (err == kAXErrorSuccess && focusedRef && CFGetTypeID(focusedRef) == AXUIElementGetTypeID()) {
+        focused = (AXUIElementRef)focusedRef;
+        pid_t ownerPid = 0;
+        if (AXUIElementGetPid(focused, &ownerPid) == kAXErrorSuccess && ownerPid == getpid()) {
+            CFRelease(focusedRef);
+            return false;
+        }
+        NSString *fRole = lt_ax_string(focused, kAXRoleAttribute) ?: @"";
+        if ([fRole isEqualToString:@"AXWindow"] || [fRole isEqualToString:@"AXApplication"]) {
+            if (outBareShell) *outBareShell = true;
+        }
+        if (lt_extract_selection_from_ax_element(focused, pt, appId, outResp, outBlockedSensitive)) {
+            CFRelease(focusedRef);
+            return true;
+        }
+        if (outBlockedSensitive && *outBlockedSensitive) {
+            CFRelease(focusedRef);
+            return false;
+        }
+    } else if (focusedRef) {
+        CFRelease(focusedRef);
+        focusedRef = NULL;
+    } else {
+        if (outBareShell) *outBareShell = true;
+    }
+
+    // Fallback A: Query frontmost application's own kAXFocusedUIElementAttribute if system-wide missed it
+    if (frontPid > 0 && frontPid != getpid()) {
+        AXUIElementRef appElem = AXUIElementCreateApplication(frontPid);
+        if (appElem) {
+            AXUIElementSetMessagingTimeout(appElem, 0.2f);
+            CFTypeRef appFocusedRef = NULL;
+            if (AXUIElementCopyAttributeValue(appElem, kAXFocusedUIElementAttribute, &appFocusedRef) == kAXErrorSuccess &&
+                appFocusedRef && CFGetTypeID(appFocusedRef) == AXUIElementGetTypeID()) {
+                AXUIElementRef appFocused = (AXUIElementRef)appFocusedRef;
+                if (!focused || !CFEqual(focused, appFocused)) {
+                    if (lt_extract_selection_from_ax_element(appFocused, pt, appId, outResp, outBlockedSensitive)) {
+                        CFRelease(appFocusedRef);
+                        CFRelease(appElem);
+                        if (focusedRef) CFRelease(focusedRef);
+                        return true;
+                    }
+                    if (outBlockedSensitive && *outBlockedSensitive) {
+                        CFRelease(appFocusedRef);
+                        CFRelease(appElem);
+                        if (focusedRef) CFRelease(focusedRef);
+                        return false;
+                    }
+                    if (lt_climb_ancestors_for_selection(appFocused, 10, pt, appId, outResp, outBlockedSensitive)) {
+                        CFRelease(appFocusedRef);
+                        CFRelease(appElem);
+                        if (focusedRef) CFRelease(focusedRef);
+                        return true;
+                    }
+                }
+                CFRelease(appFocusedRef);
+            }
+            CFRelease(appElem);
+        }
+    }
+
+    // Fallback B: When DOM `document.activeElement` on a web page is a `<button>`, `<a>`, or empty `<input>`,
+    // climb from `focused` to the enclosing `AXWebArea` where the actual highlighted text selection lives!
+    if (focused) {
+        bool found = lt_climb_ancestors_for_selection(focused, 10, pt, appId, outResp, outBlockedSensitive);
+        CFRelease(focusedRef);
+        focusedRef = NULL;
+        focused = NULL;
+        if (found || (outBlockedSensitive && *outBlockedSensitive)) {
+            return found;
+        }
+    }
+
+    // Fallback C: Probe the element under cursor `(x, y)` (and its enclosing `AXWebArea`) within `frontPid`
+    if (frontPid > 0 && frontPid != getpid()) {
+        AXUIElementRef sysHit = AXUIElementCreateSystemWide();
+        AXUIElementSetMessagingTimeout(sysHit, 0.2f);
+        AXUIElementRef hitElem = NULL;
+        AXError hitErr = AXUIElementCopyElementAtPosition(sysHit, (float)pt.x, (float)pt.y, &hitElem);
+        CFRelease(sysHit);
+
+        if (hitErr == kAXErrorSuccess && hitElem) {
+            pid_t hitPid = 0;
+            if (AXUIElementGetPid(hitElem, &hitPid) == kAXErrorSuccess && hitPid == frontPid) {
+                NSString *hRole = lt_ax_string(hitElem, kAXRoleAttribute) ?: @"";
+                if ([hRole isEqualToString:@"AXWindow"] || [hRole isEqualToString:@"AXApplication"]) {
+                    if (outBareShell) *outBareShell = true;
+                }
+                if (lt_extract_selection_from_ax_element(hitElem, pt, appId, outResp, outBlockedSensitive)) {
+                    CFRelease(hitElem);
+                    return true;
+                }
+                if (!(outBlockedSensitive && *outBlockedSensitive)) {
+                    if (lt_climb_ancestors_for_selection(hitElem, 12, pt, appId, outResp, outBlockedSensitive)) {
+                        CFRelease(hitElem);
+                        return true;
+                    }
+                }
+            }
+            CFRelease(hitElem);
+        }
+    }
+
+    return false;
+}
+
 char *lt_macos_extract_selection_json(double x, double y, bool allow_clipboard_fallback) {
     CGPoint pt = CGPointMake(x, y);
     if (!AXIsProcessTrusted()) {
@@ -1080,124 +1545,37 @@ char *lt_macos_extract_selection_json(double x, double y, bool allow_clipboard_f
 
     NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
     NSString *appId = front ? (front.bundleIdentifier ?: front.localizedName) : nil;
-    if (front && front.processIdentifier != getpid()) {
-        lt_ensure_app_ax_awake(front.processIdentifier, appId);
+    pid_t frontPid = front ? front.processIdentifier : 0;
+    bool justAwakened = false;
+    if (frontPid > 0 && frontPid != getpid()) {
+        justAwakened = lt_ensure_app_ax_awake(frontPid, appId, false);
     }
 
-    AXUIElementRef sys = AXUIElementCreateSystemWide();
-    AXUIElementSetMessagingTimeout(sys, 0.25f);
-    CFTypeRef focusedRef = NULL;
-    AXError err = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute, &focusedRef);
-    CFRelease(sys);
+    NSDictionary *selResp = nil;
+    bool blockedSensitive = false;
+    bool bareShell = false;
+    if (lt_probe_ax_selection_once(frontPid, pt, appId, &selResp, &blockedSensitive, &bareShell)) {
+        return lt_json_encode(selResp);
+    }
+    if (blockedSensitive) {
+        return lt_json_encode(@{ @"status": @"blockedSensitive" });
+    }
 
-    if (err == kAXErrorSuccess && focusedRef && CFGetTypeID(focusedRef) == AXUIElementGetTypeID()) {
-        AXUIElementRef focused = (AXUIElementRef)focusedRef;
-        AXUIElementSetMessagingTimeout(focused, 0.25f);
-
-        pid_t ownerPid = 0;
-        AXUIElementGetPid(focused, &ownerPid);
-        if (ownerPid == getpid()) {
-            CFRelease(focusedRef);
-            return lt_json_encode(@{ @"status": @"none" });
+    // If a lazy browser/Electron tab hasn't attached its AX tree yet (`bareShell` or `justAwakened`),
+    // force-wake enhanced AX and retry once after 50ms so first-tap selection works immediately.
+    if ((justAwakened || bareShell) && frontPid > 0 && frontPid != getpid() && lt_is_chromium_or_electron_bundle(appId)) {
+        lt_ensure_app_ax_awake(frontPid, appId, true);
+        usleep(50000);
+        if (lt_probe_ax_selection_once(frontPid, pt, appId, &selResp, &blockedSensitive, NULL)) {
+            return lt_json_encode(selResp);
         }
-
-        if (lt_ax_is_protected(focused)) {
-            CFRelease(focusedRef);
+        if (blockedSensitive) {
             return lt_json_encode(@{ @"status": @"blockedSensitive" });
         }
-
-        NSString *role = lt_ax_string(focused, kAXRoleAttribute);
-        CGRect elemRect = CGRectZero;
-        bool hasElemRect = lt_ax_frame(focused, &elemRect);
-        NSString *selText = lt_ax_string(focused, kAXSelectedTextAttribute);
-        CGRect selBounds = CGRectZero;
-        bool hasBounds = false;
-        CFRange selectedRange = CFRangeMake(0, 0);
-        bool hasSelectedRange = false;
-
-        CFTypeRef rangeRef = NULL;
-        if (AXUIElementCopyAttributeValue(focused, kAXSelectedTextRangeAttribute, &rangeRef) == kAXErrorSuccess && rangeRef) {
-            if (CFGetTypeID(rangeRef) == AXValueGetTypeID()) {
-                CFRange r = CFRangeMake(0, 0);
-                if (AXValueGetValue((AXValueRef)rangeRef, kAXValueCFRangeType, &r) && r.location >= 0 && r.length > 0) {
-                    selectedRange = r;
-                    hasSelectedRange = true;
-                    if (!selText || selText.length == 0) {
-                        selText = lt_ax_string_for_range(focused, r);
-                    }
-                    hasBounds = lt_ax_bounds_for_range(focused, r, &selBounds);
-                }
-            }
-            CFRelease(rangeRef);
-        }
-
-        if (!hasBounds) {
-            CFTypeRef markerRange = NULL;
-            if (AXUIElementCopyAttributeValue(focused, CFSTR("AXSelectedTextMarkerRange"), &markerRange) == kAXErrorSuccess && markerRange) {
-                CFTypeRef boundsVal = NULL;
-                if (AXUIElementCopyParameterizedAttributeValue(focused, CFSTR("AXBoundsForTextMarkerRange"), markerRange, &boundsVal) == kAXErrorSuccess && boundsVal) {
-                    if (CFGetTypeID(boundsVal) == AXValueGetTypeID()) {
-                        CGRect r = CGRectZero;
-                        if (AXValueGetValue((AXValueRef)boundsVal, kAXValueCGRectType, &r) && r.size.width > 0 && r.size.height > 0) {
-                            selBounds = r;
-                            hasBounds = true;
-                        }
-                    }
-                    CFRelease(boundsVal);
-                }
-                CFRelease(markerRange);
-            }
-        }
-
-        bool pointerInside = false;
-        if (hasBounds && CGRectContainsPoint(CGRectInset(selBounds, -6.0, -6.0), pt)) {
-            pointerInside = true;
-            // Refine against multi-line union bounding boxes when character-index mapping is supported.
-            CFRange ptRange = CFRangeMake(0, 0);
-            if (hasSelectedRange && lt_ax_range_for_position(focused, pt, &ptRange)) {
-                if (ptRange.location < selectedRange.location ||
-                    ptRange.location >= selectedRange.location + selectedRange.length) {
-                    pointerInside = false;
-                }
-            }
-        }
-
-        CFRelease(focusedRef);
-
-        NSString *trimmed = [selText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (trimmed && trimmed.length > 0) {
-            NSMutableDictionary *resp = [@{
-                @"status": @"ok",
-                @"text": trimmed,
-                @"source": @"accessibility",
-                @"role": role ?: [NSNull null],
-                @"pointerInside": @(pointerInside),
-                @"appId": appId ?: [NSNull null]
-            } mutableCopy];
-            if (hasBounds) {
-                resp[@"rect"] = @{
-                    @"x": @(selBounds.origin.x),
-                    @"y": @(selBounds.origin.y),
-                    @"width": @(selBounds.size.width),
-                    @"height": @(selBounds.size.height)
-                };
-            }
-            if (hasElemRect) {
-                resp[@"elemRect"] = @{
-                    @"x": @(elemRect.origin.x),
-                    @"y": @(elemRect.origin.y),
-                    @"width": @(elemRect.size.width),
-                    @"height": @(elemRect.size.height)
-                };
-            }
-            return lt_json_encode(resp);
-        }
-    } else if (focusedRef) {
-        CFRelease(focusedRef);
     }
 
     // Optional safe clipboard backup-copy-restore fallback
-    if (allow_clipboard_fallback && front && front.processIdentifier != getpid()) {
+    if (allow_clipboard_fallback && front && frontPid != getpid()) {
         NSString *copied = lt_clipboard_fallback_copy();
         NSString *trimmed = [copied stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (trimmed && trimmed.length > 0) {
@@ -1232,7 +1610,7 @@ static NSString *lt_best_element_text(AXUIElementRef elem, NSString *role) {
     return nil;
 }
 
-// Bounded DFS (max depth 4, max 24 visited nodes) matching child geometry & RangeForPosition against `pt`
+// Bounded DFS (max depth 5, up to 160 fast sibling-frame checks per container, 40 overlapping nodes inspected)
 static AXUIElementRef lt_find_deepest_text_child_retained(
     AXUIElementRef root,
     CGPoint pt,
@@ -1240,7 +1618,7 @@ static AXUIElementRef lt_find_deepest_text_child_retained(
     int depth,
     int *visitedBudget
 ) {
-    if (!root || depth > 4 || *visitedBudget <= 0) return NULL;
+    if (!root || depth > 5 || *visitedBudget <= 0) return NULL;
 
     CFTypeRef childrenRef = NULL;
     if (AXUIElementCopyAttributeValue(root, kAXChildrenAttribute, &childrenRef) != kAXErrorSuccess || !childrenRef) {
@@ -1252,7 +1630,7 @@ static AXUIElementRef lt_find_deepest_text_child_retained(
     }
 
     CFArrayRef children = (CFArrayRef)childrenRef;
-    CFIndex count = CFArrayGetCount(children);
+    CFIndex count = MIN(CFArrayGetCount(children), 160);
     AXUIElementRef bestMatch = NULL;
     bool bestHasRange = false;
     CGFloat bestArea = CGFLOAT_MAX;
@@ -1260,8 +1638,20 @@ static AXUIElementRef lt_find_deepest_text_child_retained(
     for (CFIndex i = 0; i < count && *visitedBudget > 0; i++) {
         AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(children, i);
         if (!child) continue;
+        AXUIElementSetMessagingTimeout(child, 0.18f);
+
+        // Filter by bounding rectangle FIRST so off-target siblings on long web pages never exhaust
+        // `visitedBudget` before we reach the paragraph under `pt`!
+        CGRect frame = CGRectZero;
+        bool hasFrame = lt_ax_frame(child, &frame);
+        if (hasFrame) {
+            CGRect expanded = CGRectInset(frame, -4.0, -4.0);
+            if (!CGRectContainsPoint(expanded, pt)) {
+                continue;
+            }
+        }
+
         (*visitedBudget)--;
-        AXUIElementSetMessagingTimeout(child, 0.2f);
 
         pid_t childPid = 0;
         if (AXUIElementGetPid(child, &childPid) == kAXErrorSuccess && childPid != expectedPid) {
@@ -1269,15 +1659,6 @@ static AXUIElementRef lt_find_deepest_text_child_retained(
         }
         if (lt_ax_is_protected(child)) {
             continue;
-        }
-
-        CGRect frame = CGRectZero;
-        bool hasFrame = lt_ax_frame(child, &frame);
-        if (hasFrame) {
-            CGRect expanded = CGRectInset(frame, -3.0, -3.0);
-            if (!CGRectContainsPoint(expanded, pt)) {
-                continue;
-            }
         }
 
         // Recurse deeper first to prefer exact inline leaf (`<span>`, `<a>`, `AXStaticText`)
@@ -1423,6 +1804,17 @@ static NSDictionary *lt_try_aggregate_parent_paragraph(AXUIElementRef leaf, NSIn
     return bestResult;
 }
 
+static bool lt_is_bare_ax_container_role(NSString *role) {
+    if (!role || role.length == 0) return true;
+    return ([role isEqualToString:@"AXWindow"] ||
+            [role isEqualToString:@"AXApplication"] ||
+            [role isEqualToString:@"AXWebArea"] ||
+            [role isEqualToString:@"AXScrollArea"] ||
+            [role isEqualToString:@"AXSplitGroup"] ||
+            [role isEqualToString:@"AXLayoutArea"] ||
+            [role isEqualToString:@"AXGroup"]);
+}
+
 char *lt_macos_extract_hover_ax_json(double x, double y) {
     if (!AXIsProcessTrusted()) {
         return lt_json_encode(@{ @"status": @"permissionDenied" });
@@ -1435,72 +1827,97 @@ char *lt_macos_extract_hover_ax_json(double x, double y) {
     }
 
     NSString *appId = lt_bundle_id_for_pid(winHit.pid);
-    bool justAwakened = lt_ensure_app_ax_awake(winHit.pid, appId);
+    bool justAwakened = lt_ensure_app_ax_awake(winHit.pid, appId, false);
+    bool isLazyWebApp = lt_is_chromium_or_electron_bundle(appId);
+    int maxAttempts = (justAwakened || isLazyWebApp) ? 3 : 2;
 
-    AXUIElementRef sys = AXUIElementCreateSystemWide();
-    AXUIElementSetMessagingTimeout(sys, 0.25f);
     AXUIElementRef hitElem = NULL;
-    AXError err = AXUIElementCopyElementAtPosition(sys, (float)pt.x, (float)pt.y, &hitElem);
-    CFRelease(sys);
-
-    // If we just woke up a lazy Chromium/Electron renderer tree, it often returns only a bare AXWindow/AXGroup
-    // for ~40-60ms while its renderer builds the DOM accessibility tree. Retry once after 55ms!
-    bool bareShellOnWake = false;
-    if (justAwakened && err == kAXErrorSuccess && hitElem) {
-        NSString *initialRole = lt_ax_string(hitElem, kAXRoleAttribute) ?: @"";
-        if ([initialRole isEqualToString:@"AXWindow"] || [initialRole isEqualToString:@"AXApplication"]) {
-            bareShellOnWake = true;
-        }
-    }
-    if (err != kAXErrorSuccess || !hitElem || bareShellOnWake) {
-        if (hitElem) {
-            CFRelease(hitElem);
-            hitElem = NULL;
-        }
-        usleep(justAwakened ? 55000 : 25000);
-        AXUIElementRef sys2 = AXUIElementCreateSystemWide();
-        AXUIElementSetMessagingTimeout(sys2, 0.25f);
-        err = AXUIElementCopyElementAtPosition(sys2, (float)pt.x, (float)pt.y, &hitElem);
-        CFRelease(sys2);
-    }
-
-    if (err != kAXErrorSuccess || !hitElem) {
-        return lt_json_encode(@{ @"status": @"positionUnresolved", @"appId": appId ?: [NSNull null] });
-    }
-
-    AXUIElementSetMessagingTimeout(hitElem, 0.25f);
-    pid_t elemPid = 0;
-    AXUIElementGetPid(hitElem, &elemPid);
-    if (elemPid == getpid()) {
-        CFRelease(hitElem);
-        return lt_json_encode(@{ @"status": @"positionUnresolved" });
-    }
-    if (lt_ax_is_protected(hitElem)) {
-        CFRelease(hitElem);
-        return lt_json_encode(@{ @"status": @"blockedSensitive", @"appId": appId ?: [NSNull null] });
-    }
-
-    // 1. Try direct verified parameterized range mapping at cursor
     CFRange charRange = CFRangeMake(0, 0);
     CGRect charBounds = CGRectZero;
     bool hasCharBounds = false;
-    bool hasRange = lt_ax_has_verified_range_at_point(hitElem, pt, &charRange, &charBounds, &hasCharBounds);
+    bool hasRange = false;
+    NSString *role = @"";
+    CGRect elemRect = CGRectZero;
+    bool hasElemRect = false;
 
-    // 2. If direct element didn't resolve a verified character range, walk up to 4 levels / 24 children by rect!
-    if (!hasRange) {
-        int budget = 24;
-        pid_t targetPid = elemPid > 0 ? elemPid : winHit.pid;
-        AXUIElementRef deepChild = lt_find_deepest_text_child_retained(hitElem, pt, targetPid, 1, &budget);
-        if (deepChild) {
+    for (int attempt = 0; attempt < maxAttempts; attempt++) {
+        if (attempt > 0) {
+            if (hitElem) {
+                CFRelease(hitElem);
+                hitElem = NULL;
+            }
+            if (isLazyWebApp) {
+                lt_ensure_app_ax_awake(winHit.pid, appId, true);
+            }
+            usleep(attempt == 1 ? 45000 : 60000);
+        }
+
+        AXUIElementRef sys = AXUIElementCreateSystemWide();
+        AXUIElementSetMessagingTimeout(sys, 0.22f);
+        AXError err = AXUIElementCopyElementAtPosition(sys, (float)pt.x, (float)pt.y, &hitElem);
+        CFRelease(sys);
+
+        if (err != kAXErrorSuccess || !hitElem) {
+            hitElem = NULL;
+            continue;
+        }
+
+        AXUIElementSetMessagingTimeout(hitElem, 0.22f);
+        pid_t elemPid = 0;
+        AXUIElementGetPid(hitElem, &elemPid);
+        if (elemPid == getpid()) {
             CFRelease(hitElem);
-            hitElem = deepChild;
-            hasRange = lt_ax_has_verified_range_at_point(hitElem, pt, &charRange, &charBounds, &hasCharBounds);
+            return lt_json_encode(@{ @"status": @"positionUnresolved" });
+        }
+        if (lt_ax_is_protected(hitElem)) {
+            CFRelease(hitElem);
+            return lt_json_encode(@{ @"status": @"blockedSensitive", @"appId": appId ?: [NSNull null] });
+        }
+
+        // 1. Try direct verified parameterized range mapping at cursor
+        charRange = CFRangeMake(0, 0);
+        charBounds = CGRectZero;
+        hasCharBounds = false;
+        hasRange = lt_ax_has_verified_range_at_point(hitElem, pt, &charRange, &charBounds, &hasCharBounds);
+
+        // 2. If direct element didn't resolve a verified character range, walk up to 5 levels / 40 overlapping nodes!
+        if (!hasRange) {
+            int budget = 40;
+            pid_t targetPid = elemPid > 0 ? elemPid : winHit.pid;
+            AXUIElementRef deepChild = lt_find_deepest_text_child_retained(hitElem, pt, targetPid, 1, &budget);
+            if (deepChild) {
+                CFRelease(hitElem);
+                hitElem = deepChild;
+                hasRange = lt_ax_has_verified_range_at_point(hitElem, pt, &charRange, &charBounds, &hasCharBounds);
+            }
+        }
+
+        role = lt_ax_string(hitElem, kAXRoleAttribute) ?: @"";
+        elemRect = CGRectZero;
+        hasElemRect = lt_ax_frame(hitElem, &elemRect);
+
+        if (hasRange) {
+            break;
+        }
+
+        // Check if we hit a genuine short control/heading label (if so, no need to sleep/retry)
+        NSString *candLabel = [lt_best_element_text(hitElem, role)
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (candLabel.length > 0 && candLabel.length <= 180 &&
+            (!hasElemRect || elemRect.size.height <= 96.0)) {
+            break;
+        }
+
+        // If a lazy browser/Electron tab only returned an unpopulated container (`AXWebArea`, `AXGroup`,
+        // `AXScrollArea`, `AXWindow`) while its renderer serializes the DOM AX tree, retry after 45~60ms!
+        if (!lt_is_bare_ax_container_role(role)) {
+            break;
         }
     }
 
-    NSString *role = lt_ax_string(hitElem, kAXRoleAttribute) ?: @"";
-    CGRect elemRect = CGRectZero;
-    bool hasElemRect = lt_ax_frame(hitElem, &elemRect);
+    if (!hitElem) {
+        return lt_json_encode(@{ @"status": @"positionUnresolved", @"appId": appId ?: [NSNull null] });
+    }
 
     if (hasRange && charRange.length > 0 && charRange.length <= 128) {
         CFIndex totalLen = lt_ax_char_count(hitElem);
@@ -1902,17 +2319,30 @@ char *lt_macos_ocr_at_point_json(double x, double y, bool sentence_mode) {
     }
 
     CGRect actualRegion = clipped;
+    NSArray<NSDictionary *> *lines = @[];
     CGImageRef img = lt_sck_capture_window_rect(winHit.window_id, pt, clipped, &actualRegion);
-    if (!img) {
-        return lt_json_encode(@{ @"status": @"noText" });
-    }
-    if (CGImageGetWidth(img) < 4 || CGImageGetHeight(img) < 4) {
+    if (img) {
+        if (CGImageGetWidth(img) >= 4 && CGImageGetHeight(img) >= 4) {
+            lines = lt_run_vision_ocr(img, actualRegion);
+        }
         CFRelease(img);
-        return lt_json_encode(@{ @"status": @"noText" });
     }
 
-    NSArray<NSDictionary *> *lines = lt_run_vision_ocr(img, actualRegion);
-    CFRelease(img);
+    // Fallback to composited display capture when `winHit.window_id` is a transparent overlay/helper
+    // child window sitting above the actual content window.
+    if (lines.count == 0) {
+        CGImageRef dispImg = lt_sck_capture_display_region(clipped);
+        if (dispImg) {
+            if (CGImageGetWidth(dispImg) >= 4 && CGImageGetHeight(dispImg) >= 4) {
+                lines = lt_run_vision_ocr(dispImg, clipped);
+            }
+            CFRelease(dispImg);
+        }
+    }
+
+    if (lines.count == 0) {
+        return lt_json_encode(@{ @"status": @"noText" });
+    }
 
     NSString *appId = lt_bundle_id_for_pid(winHit.pid);
     return lt_json_encode(@{

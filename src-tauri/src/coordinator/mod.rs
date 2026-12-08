@@ -111,6 +111,7 @@ pub enum CardPhase {
 pub struct CoordinatorStateMachine {
     pub trigger_held: bool,
     pub sentence_modifier_held: bool,
+    pub hover_started_this_press: bool,
     pub pointer: ScreenPoint,
     pub dwell_anchor: Option<ScreenPoint>,
     pub dwell_deadline: Option<Instant>,
@@ -131,6 +132,7 @@ pub enum StateTransitionAction {
         pointer: ScreenPoint,
         sentence_mode: bool,
     },
+    PromoteInflightHoverToTap,
     ExpandCurrentCardToSentence,
     SetPopupInteractive(bool),
     DismissPopup,
@@ -146,6 +148,7 @@ impl CoordinatorStateMachine {
         Self {
             trigger_held: false,
             sentence_modifier_held: false,
+            hover_started_this_press: false,
             pointer: ScreenPoint::default(),
             dwell_anchor: None,
             dwell_deadline: None,
@@ -165,6 +168,7 @@ impl CoordinatorStateMachine {
     ) -> StateTransitionAction {
         self.trigger_held = true;
         self.sentence_modifier_held = sentence_modifier;
+        self.hover_started_this_press = false;
         self.pointer = pointer;
 
         // Do not cover or disturb a Pinned card unless pointer is outside it
@@ -195,17 +199,21 @@ impl CoordinatorStateMachine {
         linger_ms: u64,
     ) -> StateTransitionAction {
         let had_pending_dwell = self.dwell_deadline.is_some();
+        let had_hover_started = self.hover_started_this_press;
         let was_sentence_mod = self.sentence_modifier_held;
 
         self.trigger_held = false;
         self.sentence_modifier_held = false;
+        self.hover_started_this_press = false;
         self.pointer = pointer;
         self.dwell_anchor = None;
         self.dwell_deadline = None;
 
         match self.phase {
             CardPhase::HoldingPassThrough { generation } => {
-                if dismiss_on_release {
+                // Only auto-close on release when the user actually held the key (not a quick clean tap
+                // that barely crossed `dwell_ms` milliseconds before finger lift).
+                if dismiss_on_release && !clean_tap {
                     return self.dismiss();
                 }
                 self.card.interactive = true;
@@ -225,6 +233,9 @@ impl CoordinatorStateMachine {
                     sentence_mode: was_sentence_mod,
                 }
             }
+            _ if clean_tap && had_hover_started => {
+                StateTransitionAction::PromoteInflightHoverToTap
+            }
             _ => StateTransitionAction::None,
         }
     }
@@ -232,6 +243,7 @@ impl CoordinatorStateMachine {
     pub fn on_other_key_pressed(&mut self) -> StateTransitionAction {
         self.dwell_anchor = None;
         self.dwell_deadline = None;
+        self.hover_started_this_press = false;
         StateTransitionAction::None
     }
 
@@ -246,11 +258,13 @@ impl CoordinatorStateMachine {
             // If a word card is already shown with sentence context, upgrade in-place immediately!
             if self.card.visible && self.card.scope == ExtractionScope::Word {
                 if self.card.context_sentence.is_some() {
+                    self.hover_started_this_press = true;
                     return StateTransitionAction::ExpandCurrentCardToSentence;
                 }
             }
             // Otherwise trigger immediate sentence extraction without waiting another dwell
             self.dwell_deadline = None;
+            self.hover_started_this_press = true;
             return StateTransitionAction::StartHoverExtraction {
                 pointer,
                 sentence_mode: true,
@@ -311,6 +325,7 @@ impl CoordinatorStateMachine {
         // Pointer genuinely moved to a new spot while holding trigger -> reset dwell
         self.dwell_anchor = Some(pointer);
         self.dwell_deadline = Some(now + Duration::from_millis(dwell_ms));
+        self.hover_started_this_press = false;
         StateTransitionAction::None
     }
 
@@ -320,6 +335,7 @@ impl CoordinatorStateMachine {
             if let Some(deadline) = self.dwell_deadline {
                 if now >= deadline {
                     self.dwell_deadline = None;
+                    self.hover_started_this_press = true;
                     return StateTransitionAction::StartHoverExtraction {
                         pointer: self.pointer,
                         sentence_mode: self.sentence_modifier_held,
@@ -644,6 +660,51 @@ mod tests {
             sm.on_trigger_released(pt, false, t0 + Duration::from_millis(360), true, 2500);
         assert_eq!(non_clean_rel, StateTransitionAction::None);
         assert!(!sm.card.visible);
+    }
+
+    #[test]
+    fn clean_tap_crossing_dwell_threshold_promotes_inflight_or_keeps_card_lingering() {
+        let mut sm = CoordinatorStateMachine::new();
+        let t0 = Instant::now();
+        let pt = ScreenPoint::new(320.0, 240.0);
+
+        // Case A: User taps Option for ~210ms (normal human tap > 150ms dwell) while AX/OCR extraction
+        // is still in flight -> MUST promote in-flight hover to tap instead of cancelling!
+        sm.on_trigger_pressed(pt, false, t0, 150);
+        assert_eq!(
+            sm.on_tick(t0 + Duration::from_millis(155), 2500),
+            StateTransitionAction::StartHoverExtraction {
+                pointer: pt,
+                sentence_mode: false,
+            }
+        );
+        let rel_inflight =
+            sm.on_trigger_released(pt, true, t0 + Duration::from_millis(210), true, 2500);
+        assert_eq!(rel_inflight, StateTransitionAction::PromoteInflightHoverToTap);
+
+        // Case B: Extraction finished at 170ms and user lifted finger from tap at 205ms (`clean_tap = true`)
+        // with `dismiss_on_release = true` -> card MUST transition to interactive Lingering instead of vanishing after 35ms!
+        let t1 = t0 + Duration::from_millis(500);
+        sm.on_trigger_pressed(pt, false, t1, 150);
+        let _ = sm.on_tick(t1 + Duration::from_millis(155), 2500);
+        sm.present_card(
+            PopupCardViewState {
+                generation: 7,
+                original_text: "latency".into(),
+                ..Default::default()
+            },
+            Some(ScreenRect::new(310.0, 232.0, 52.0, 18.0)),
+            ScreenRect::new(310.0, 260.0, 360.0, 130.0),
+            false,
+            t1 + Duration::from_millis(170),
+            2500,
+        );
+        let rel_card =
+            sm.on_trigger_released(pt, true, t1 + Duration::from_millis(205), true, 2500);
+        assert_eq!(rel_card, StateTransitionAction::SetPopupInteractive(true));
+        assert!(sm.card.visible);
+        assert!(sm.card.interactive);
+        assert!(matches!(sm.phase, CardPhase::Lingering { .. }));
     }
     #[test]
     fn oversized_word_anchor_rect_does_not_freeze_reextraction_when_sliding_cursor() {

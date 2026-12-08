@@ -114,10 +114,10 @@ pub(crate) fn execute_hover_extraction(
     ocr_enabled: bool,
     gen: u64,
 ) -> Result<ExtractionSnapshot, ExtractionFailure> {
-    // 1. Selection-first routing ONLY when the pointer is resting on the active selection itself
+    // 1. Selection-first routing when the pointer is over the focused app (or slightly past window edge on Desktop)
     let focused_id = platform.focused_app_id();
     let point_id = platform.app_id_at_point(pointer);
-    if focused_id.is_some() && focused_id == point_id {
+    if focused_id.is_some() && (point_id == focused_id || point_id.is_none()) {
         if let Ok(Some(sel_snap)) = platform.extract_hovered_selection(pointer, gen) {
             return Ok(sel_snap);
         }
@@ -277,11 +277,11 @@ impl AppController {
                     let cancel_inflight = settings.dismiss_on_trigger_release
                         && matches!(act, StateTransitionAction::None)
                         && !guard.card.visible
-                        && self.active_request_kind.load(Ordering::Relaxed) == REQUEST_KIND_HOVER;
+                        && self.active_request_kind.load(Ordering::SeqCst) == REQUEST_KIND_HOVER;
                     (act, updated_card, cancel_inflight)
                 };
                 if cancel_inflight_hover {
-                    self.active_request_kind.store(REQUEST_KIND_NONE, Ordering::Relaxed);
+                    self.active_request_kind.store(REQUEST_KIND_NONE, Ordering::SeqCst);
                     self.gate.invalidate();
                 }
                 self.apply_transition(action);
@@ -341,19 +341,35 @@ impl AppController {
                 pointer,
                 sentence_mode,
             } => {
+                self.active_request_kind
+                    .store(REQUEST_KIND_HOVER, Ordering::SeqCst);
+                let gen = self.gate.advance();
                 let ctrl = Arc::clone(self);
                 tauri::async_runtime::spawn(async move {
-                    ctrl.run_hover_flow(pointer, sentence_mode, false).await;
+                    ctrl.run_hover_flow_with_gen(pointer, sentence_mode, false, gen)
+                        .await;
                 });
             }
             StateTransitionAction::StartTapExtraction {
                 pointer,
                 sentence_mode,
             } => {
+                self.active_request_kind
+                    .store(REQUEST_KIND_TAP, Ordering::SeqCst);
+                let gen = self.gate.advance();
                 let ctrl = Arc::clone(self);
                 tauri::async_runtime::spawn(async move {
-                    ctrl.run_hover_flow(pointer, sentence_mode, true).await;
+                    ctrl.run_hover_flow_with_gen(pointer, sentence_mode, true, gen)
+                        .await;
                 });
+            }
+            StateTransitionAction::PromoteInflightHoverToTap => {
+                let _ = self.active_request_kind.compare_exchange(
+                    REQUEST_KIND_HOVER,
+                    REQUEST_KIND_TAP,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
             }
             StateTransitionAction::ExpandCurrentCardToSentence => {
                 let ctrl = Arc::clone(self);
@@ -367,6 +383,8 @@ impl AppController {
                 }
             }
             StateTransitionAction::DismissPopup => {
+                self.active_request_kind
+                    .store(REQUEST_KIND_NONE, Ordering::SeqCst);
                 self.gate.invalidate();
                 if let Some(popup) = self.app.get_webview_window("popup") {
                     self.platform.hide_popup(&popup);
@@ -400,22 +418,19 @@ impl AppController {
             Some(Ok(Some(mut snapshot))) => {
                 {
                     let guard = self.state.lock();
-                    if guard.card.visible
-                        && guard.card.is_streaming
-                        && guard.card.original_text == snapshot.text
-                    {
+                    if guard.card.visible && guard.card.original_text == snapshot.text {
                         return;
                     }
                 }
                 self.active_request_kind
-                    .store(REQUEST_KIND_SELECTION, Ordering::Relaxed);
+                    .store(REQUEST_KIND_SELECTION, Ordering::SeqCst);
                 let gen = self.gate.advance();
                 snapshot.generation = gen;
                 self.present_and_translate(snapshot, true).await;
             }
             Some(Err(failure)) if explicit_trigger => {
                 self.active_request_kind
-                    .store(REQUEST_KIND_SELECTION, Ordering::Relaxed);
+                    .store(REQUEST_KIND_SELECTION, Ordering::SeqCst);
                 let gen = self.gate.advance();
                 self.present_status_card(gen, pointer, failure.user_message());
             }
@@ -429,21 +444,36 @@ impl AppController {
         sentence_mode: bool,
         from_tap: bool,
     ) {
-        let settings = self.storage.settings();
-        let target_app = self.platform.app_id_at_point(pointer);
-        if settings.is_app_excluded(target_app.as_deref()) {
-            return;
-        }
-
         self.active_request_kind.store(
             if from_tap {
                 REQUEST_KIND_TAP
             } else {
                 REQUEST_KIND_HOVER
             },
-            Ordering::Relaxed,
+            Ordering::SeqCst,
         );
         let gen = self.gate.advance();
+        self.run_hover_flow_with_gen(pointer, sentence_mode, from_tap, gen)
+            .await;
+    }
+
+    async fn run_hover_flow_with_gen(
+        self: &Arc<Self>,
+        pointer: ScreenPoint,
+        sentence_mode: bool,
+        from_tap: bool,
+        gen: u64,
+    ) {
+        let settings = self.storage.settings();
+        let target_app = self.platform.app_id_at_point(pointer);
+        if settings.is_app_excluded(target_app.as_deref()) {
+            if self.gate.is_current(gen) {
+                self.active_request_kind
+                    .store(REQUEST_KIND_NONE, Ordering::SeqCst);
+            }
+            return;
+        }
+
         let platform = Arc::clone(&self.platform);
         let ocr_enabled = settings.enable_ocr_fallback;
 
@@ -461,15 +491,21 @@ impl AppController {
             Ok(snapshot) => {
                 let outcome_str = format!("ok:{:?}:{:?}", snapshot.source, snapshot.scope);
                 self.write_diagnostics("hoverExtraction", &outcome_str, target_app.as_deref());
+                let promoted_to_tap =
+                    from_tap || self.active_request_kind.load(Ordering::SeqCst) == REQUEST_KIND_TAP;
                 let force_interactive =
-                    from_tap || snapshot.scope == ExtractionScope::Selection;
+                    promoted_to_tap || snapshot.scope == ExtractionScope::Selection;
                 self.present_and_translate(snapshot, force_interactive).await;
             }
             Err(ExtractionFailure::PermissionDenied) => {
+                self.active_request_kind
+                    .store(REQUEST_KIND_NONE, Ordering::SeqCst);
                 self.write_diagnostics("hoverExtraction", "err:PermissionDenied", target_app.as_deref());
                 self.present_status_card(gen, pointer, ExtractionFailure::PermissionDenied.user_message());
             }
             Err(other) => {
+                self.active_request_kind
+                    .store(REQUEST_KIND_NONE, Ordering::SeqCst);
                 let err_str = format!("err:{:?}", other);
                 self.write_diagnostics("hoverExtraction", &err_str, target_app.as_deref());
                 // Silent miss over blank desktop/margins so normal modifier usage is never noisy
@@ -2203,5 +2239,56 @@ mod hover_flow_tests {
             ..Default::default()
         };
         assert_eq!(estimate_initial_popup_height(&card), 128.0);
+
+        // When drag-selection ends slightly past the window border over Desktop (`app_at_point: None`),
+        // tapping Option MUST still translate the active selection in `focused_app`!
+        let desktop_edge_platform = FakeHoverPlatform {
+            focused_app: Some("com.google.Chrome".into()),
+            app_at_point: None,
+            selection: Some(ExtractionSnapshot {
+                generation: 10,
+                text: "Selection dragged to window edge".into(),
+                context: None,
+                sentence_completeness: None,
+                scope: ExtractionScope::Selection,
+                completeness: ExtractionCompleteness::Complete,
+                source: ExtractionSource::Accessibility,
+                anchor_rect: Some(ScreenRect::new(350.0, 320.0, 140.0, 22.0)),
+                pointer,
+                app_id: Some("com.google.Chrome".into()),
+            }),
+            ax_result: Err(ExtractionFailure::PositionUnresolved),
+            ocr_result: Err(ExtractionFailure::NoText),
+        };
+        let edge_resolved = execute_hover_extraction(&desktop_edge_platform, pointer, false, true, 10)
+            .expect("selection must route when pointer rests on Desktop border");
+        assert_eq!(edge_resolved.scope, ExtractionScope::Selection);
+        assert_eq!(edge_resolved.text, "Selection dragged to window edge");
+
+        // Conversely, hovering over a DIFFERENT unfocused app window (`com.apple.Preview`) MUST NOT be
+        // hijacked by Chrome's selection!
+        let other_app_platform = FakeHoverPlatform {
+            focused_app: Some("com.google.Chrome".into()),
+            app_at_point: Some("com.apple.Preview".into()),
+            selection: desktop_edge_platform.selection.clone(),
+            ax_result: Ok(ExtractionSnapshot {
+                generation: 11,
+                text: "PreviewWord".into(),
+                context: None,
+                sentence_completeness: None,
+                scope: ExtractionScope::Word,
+                completeness: ExtractionCompleteness::Complete,
+                source: ExtractionSource::Accessibility,
+                anchor_rect: Some(ScreenRect::new(400.0, 322.0, 64.0, 18.0)),
+                pointer,
+                app_id: Some("com.apple.Preview".into()),
+            }),
+            ocr_result: Err(ExtractionFailure::NoText),
+        };
+        let preview_resolved =
+            execute_hover_extraction(&other_app_platform, pointer, false, true, 11)
+                .expect("must extract word from unfocused app under cursor");
+        assert_eq!(preview_resolved.scope, ExtractionScope::Word);
+        assert_eq!(preview_resolved.text, "PreviewWord");
     }
 }

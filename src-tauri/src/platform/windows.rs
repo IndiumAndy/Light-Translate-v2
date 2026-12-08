@@ -249,14 +249,14 @@ unsafe extern "system" fn keyboard_hook_proc(
                     let clean_tap = !st.other_key_during_tap
                         && st
                             .tap_press_time
-                            .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(280))
-                        && st.tap_press_point.distance_to(pointer) < 12.0;
+                            .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(450))
+                        && st.tap_press_point.distance_to(pointer) < 20.0;
                     let valid_tap = DOUBLE_TAP_ENABLED.load(Ordering::Relaxed) && clean_tap;
 
                     let fire_double_tap = if valid_tap {
                         if st
                             .last_tap_release
-                            .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(360))
+                            .is_some_and(|prev| now.duration_since(prev) <= Duration::from_millis(380))
                         {
                             st.last_tap_release = None;
                             true
@@ -272,7 +272,7 @@ unsafe extern "system" fn keyboard_hook_proc(
 
                     emit_event(PlatformInputEvent::TriggerReleased {
                         pointer,
-                        clean_tap,
+                        clean_tap: clean_tap && !fire_double_tap,
                     });
                     if fire_double_tap {
                         emit_event(PlatformInputEvent::DoubleTapSelection { pointer });

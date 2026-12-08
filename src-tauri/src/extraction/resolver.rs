@@ -618,7 +618,7 @@ impl OcrClusterer {
             .filter(|w| w.confidence >= Self::MIN_CONFIDENCE && w.rect.is_valid())
             .collect();
 
-        // Prefer exact box hit first; otherwise closest center within tolerance
+        // Prefer exact box hit first; otherwise allow a tight secondary line-height/edge snap
         let hit = all_words
             .iter()
             .copied()
@@ -631,6 +631,19 @@ impl OcrClusterer {
                 let da = ScreenPoint::new(a.rect.mid_x(), a.rect.mid_y()).distance_to(point);
                 let db = ScreenPoint::new(b.rect.mid_x(), b.rect.mid_y()).distance_to(point);
                 da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .or_else(|| {
+                all_words
+                    .iter()
+                    .copied()
+                    .filter(|w| w.rect.inset_by(-9.0, -6.0).contains(point))
+                    .min_by(|a, b| {
+                        let da =
+                            ScreenPoint::new(a.rect.mid_x(), a.rect.mid_y()).distance_to(point);
+                        let db =
+                            ScreenPoint::new(b.rect.mid_x(), b.rect.mid_y()).distance_to(point);
+                        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+                    })
             })?
             .clone();
 
